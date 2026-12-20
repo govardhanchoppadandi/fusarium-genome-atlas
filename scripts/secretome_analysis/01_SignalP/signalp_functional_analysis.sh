@@ -1,4 +1,3 @@
-
 #!/bin/bash
 set -Eeuo pipefail
 
@@ -29,6 +28,7 @@ if [ "$TOTAL" -eq 0 ]; then
 fi
 
 declare -A SEEN
+
 for PROT in "${FILES[@]}"; do
     NAME=$(basename "$PROT")
     NAME="${NAME%.*}"
@@ -54,6 +54,107 @@ echo "Output: $OUT"
 echo "Subfolders will NOT be processed."
 echo "=========================================="
 
+# FUNCTION: VALIDATE EXISTING SIGNALP RESULTS
+
+validate_existing() {
+
+    python - "$1" "$2" "$3" <<'PY'
+import sys
+from Bio import SeqIO
+
+input_fasta = sys.argv[1]
+prediction_file = sys.argv[2]
+output_fasta = sys.argv[3]
+
+VALID = set("ACDEFGHIKLMNPQRSTVWYX")
+
+records = list(SeqIO.parse(input_fasta, "fasta"))
+record_ids = {record.id for record in records}
+
+if not records:
+    raise RuntimeError("Empty input FASTA")
+
+if len(record_ids) != len(records):
+    raise RuntimeError("Duplicate input protein IDs")
+
+sp_ids = set()
+prediction_ids = set()
+
+with open(prediction_file) as handle:
+    for line in handle:
+
+        line = line.rstrip("\r\n")
+
+        if not line.strip() or line.startswith("#"):
+            continue
+
+        fields = line.split("\t")
+
+        if len(fields) < 4:
+            raise RuntimeError("Invalid SignalP prediction row")
+
+        pid = fields[0].split()[0]
+        classification = fields[1].strip()
+
+        if classification not in {"SP", "OTHER"}:
+            raise RuntimeError(
+                f"Unexpected prediction class: {classification}"
+            )
+
+        if pid in prediction_ids:
+            raise RuntimeError(
+                f"Duplicate prediction ID: {pid}"
+            )
+
+        prediction_ids.add(pid)
+
+        if classification == "SP":
+            sp_ids.add(pid)
+
+if prediction_ids != record_ids:
+    raise RuntimeError(
+        "SignalP prediction IDs do not match input FASTA"
+    )
+
+expected = {}
+
+for record in records:
+
+    if record.id not in sp_ids:
+        continue
+
+    sequence = str(record.seq).upper()
+
+    sequence = "".join(
+        aa if aa in VALID else "X"
+        for aa in sequence
+    )
+
+    expected[record.id] = sequence
+
+existing = list(SeqIO.parse(output_fasta, "fasta"))
+
+observed = {
+    record.id: str(record.seq)
+    for record in existing
+}
+
+if len(existing) != len(expected):
+    raise RuntimeError(
+        f"SP count mismatch: expected {len(expected)}, "
+        f"observed {len(existing)}"
+    )
+
+if observed != expected:
+    raise RuntimeError(
+        "Extracted protein IDs or sequences do not match"
+    )
+
+print("Existing results validated")
+print("Signal peptide-positive proteins:", len(expected))
+PY
+}
+
 for PROT in "${FILES[@]}"; do
 
     COUNT=$((COUNT + 1))
@@ -71,15 +172,32 @@ for PROT in "${FILES[@]}"; do
     INPUT_SIZE=$(stat -c %s "$PROT")
     INPUT_MTIME=$(stat -c %Y "$PROT")
 
+    # CHECK PREVIOUSLY COMPLETED RESULTS
+
     if [ -f "$DONE" ] &&
-       [ -f "$SIGOUT/prediction_results.txt" ] &&
+       [ -s "$SIGOUT/prediction_results.txt" ] &&
        [ -f "$SP" ] &&
        grep -Fxq "INPUT_SIZE=$INPUT_SIZE" "$DONE" &&
        grep -Fxq "INPUT_MTIME=$INPUT_MTIME" "$DONE"; then
 
-        SKIPPED=$((SKIPPED + 1))
-        echo "[$COUNT/$TOTAL] SKIP: $NAME (already completed)"
-        continue
+        if validate_existing \
+            "$PROT" \
+            "$SIGOUT/prediction_results.txt" \
+            "$SP"; then
+
+            SKIPPED=$((SKIPPED + 1))
+
+            echo "[$COUNT/$TOTAL] SKIP: $NAME (already completed and validated)"
+
+            continue
+
+        else
+
+            echo "WARNING: Existing results failed validation: $NAME"
+            echo "Existing results will be preserved until successful reprocessing."
+
+        fi
+
     fi
 
     echo
@@ -109,11 +227,17 @@ records = list(SeqIO.parse(source, "fasta"))
 if not records:
     raise RuntimeError("No FASTA records found")
 
+record_ids = [record.id for record in records]
+
+if len(record_ids) != len(set(record_ids)):
+    raise RuntimeError("Duplicate protein IDs found")
+
 cleaned = []
 replacements = Counter()
 modified = 0
 
 for record in records:
+
     original = str(record.seq).upper()
 
     if not original:
@@ -122,8 +246,10 @@ for record in records:
     sequence = []
 
     for aa in original:
+
         if aa in VALID:
             sequence.append(aa)
+
         else:
             sequence.append("X")
             replacements[aa] += 1
@@ -131,7 +257,9 @@ for record in records:
     sequence = "".join(sequence)
 
     if len(sequence) != len(original):
-        raise RuntimeError(f"Length changed: {record.id}")
+        raise RuntimeError(
+            f"Length changed: {record.id}"
+        )
 
     if sequence != original:
         modified += 1
@@ -153,7 +281,9 @@ if len(verified) != len(records):
     raise RuntimeError("FASTA record count changed")
 
 for record in verified:
+
     invalid = set(str(record.seq)) - VALID
+
     if invalid:
         raise RuntimeError(
             f"Invalid characters in {record.id}: {invalid}"
@@ -168,6 +298,7 @@ print("Total characters replaced:", sum(replacements.values()))
 print("Invalid characters remaining: 0")
 PY
     then
+
         FAILED=$((FAILED + 1))
         STAMP=$(date +%Y%m%d_%H%M%S)
 
@@ -181,7 +312,9 @@ PY
             mv "$TMP_INPUT" "$DIR/signalp_input_failed_$STAMP.faa"
 
         echo "FAILED: FASTA validation for $NAME"
+
         continue
+
     fi
 
     # STEP 2: SIGNALP PREDICTION
@@ -202,7 +335,9 @@ PY
         mv "$TMP_INPUT" "$DIR/signalp_input_failed_$STAMP.faa"
 
         echo "FAILED: SignalP for $NAME"
+
         continue
+
     fi
 
     if [ ! -s "$TMP_SIG/prediction_results.txt" ]; then
@@ -215,10 +350,13 @@ PY
         mv "$TMP_INPUT" "$DIR/signalp_input_failed_$STAMP.faa"
 
         echo "FAILED: prediction_results.txt missing for $NAME"
+
         continue
+
     fi
 
     # STEP 3: EXTRACT SIGNAL PEPTIDE POSITIVES
+    # CORRECTED TAB-SEPARATED PARSING
 
     if ! INPUT_FASTA="$TMP_INPUT" \
          PREDICTION_FILE="$TMP_SIG/prediction_results.txt" \
@@ -232,23 +370,56 @@ prediction_file = os.environ["PREDICTION_FILE"]
 output_fasta = os.environ["OUTPUT_FASTA"]
 
 sp_ids = set()
+prediction_ids = set()
 
 with open(prediction_file) as handle:
-    for line in handle:
-        line = line.strip()
 
-        if not line or line.startswith("#"):
+    for line in handle:
+
+        line = line.rstrip("\r\n")
+
+        if not line.strip() or line.startswith("#"):
             continue
 
-        fields = line.split()
+        # CORRECTED: split only at tab characters
+        fields = line.split("\t")
 
-        if len(fields) >= 2 and fields[1] == "SP":
-            sp_ids.add(fields[0])
+        if len(fields) < 4:
+            raise RuntimeError(
+                f"Invalid SignalP prediction row: {line}"
+            )
+
+        # Extract protein ID without its description
+        pid = fields[0].split()[0]
+
+        classification = fields[1].strip()
+
+        if classification not in {"SP", "OTHER"}:
+            raise RuntimeError(
+                f"Unexpected prediction class: {classification}"
+            )
+
+        if pid in prediction_ids:
+            raise RuntimeError(
+                f"Duplicate SignalP prediction ID: {pid}"
+            )
+
+        prediction_ids.add(pid)
+
+        if classification == "SP":
+            sp_ids.add(pid)
 
 records = list(SeqIO.parse(input_fasta, "fasta"))
+
 record_ids = {record.id for record in records}
 
-missing = sp_ids - record_ids
+if not records:
+    raise RuntimeError("Empty validated FASTA")
+
+if len(record_ids) != len(records):
+    raise RuntimeError("Duplicate FASTA protein IDs")
+
+missing = prediction_ids - record_ids
 
 if missing:
     raise RuntimeError(
@@ -256,16 +427,70 @@ if missing:
         f"{list(missing)[:5]}"
     )
 
+unpredicted = record_ids - prediction_ids
+
+if unpredicted:
+    raise RuntimeError(
+        f"Proteins missing from SignalP predictions: "
+        f"{list(unpredicted)[:5]}"
+    )
+
 selected = [
     record for record in records
     if record.id in sp_ids
 ]
 
+if len(selected) != len(sp_ids):
+    raise RuntimeError(
+        "Extracted SP protein count does not match predictions"
+    )
+
 SeqIO.write(selected, output_fasta, "fasta")
 
+# VERIFY THE EXTRACTED FASTA
+
+verified = list(SeqIO.parse(output_fasta, "fasta"))
+
+if len(verified) != len(sp_ids):
+    raise RuntimeError(
+        "Written FASTA protein count does not match predictions"
+    )
+
+verified_ids = {
+    record.id for record in verified
+}
+
+if verified_ids != sp_ids:
+    raise RuntimeError(
+        "Written FASTA IDs do not match SP prediction IDs"
+    )
+
+expected_sequences = {
+    record.id: str(record.seq)
+    for record in selected
+}
+
+observed_sequences = {
+    record.id: str(record.seq)
+    for record in verified
+}
+
+if expected_sequences != observed_sequences:
+    raise RuntimeError(
+        "Extracted FASTA sequences do not match validated input"
+    )
+
 print("Input proteins:", len(records))
+print("Total SignalP predictions:", len(prediction_ids))
+print("SignalP OTHER proteins:", len(prediction_ids) - len(sp_ids))
+print("SignalP predicted SP proteins:", len(sp_ids))
 print("Signal peptide-positive proteins:", len(selected))
+print("Verified extracted proteins:", len(verified))
+print("Extraction validation: PASSED")
 print("SignalP-positive FASTA created:", output_fasta)
+
+if not selected:
+    print("WARNING: SignalP genuinely predicted zero SP proteins")
 PY
     then
 
@@ -279,7 +504,9 @@ PY
         rm -f "$TMP_SP"
 
         echo "FAILED: FASTA extraction for $NAME"
+
         continue
+
     fi
 
     # STEP 4: PUBLISH SUCCESSFUL RESULTS
@@ -307,12 +534,14 @@ PY
     mv "$TMP_LOG" "$DIR/signalp.log"
 
     # Remove temporary validated FASTA after successful completion.
+
     rm -f "$TMP_INPUT"
 
     {
         echo "INPUT_SIZE=$INPUT_SIZE"
         echo "INPUT_MTIME=$INPUT_MTIME"
         echo "VALIDATION=completed"
+        echo "EXTRACTION_VALIDATION=completed"
         echo "COMPLETED=$(date)"
     } > "$DONE"
 
@@ -331,3 +560,7 @@ echo "Already completed/skipped: $SKIPPED"
 echo "Failed: $FAILED"
 echo "Output folder: $OUT"
 echo "=========================================="
+
+if [ "$FAILED" -gt 0 ]; then
+    exit 1
+fi
